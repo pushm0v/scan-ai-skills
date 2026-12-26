@@ -10,6 +10,7 @@ Stage 2 (AI):     `claude -p` reviews a snapshot of each skill with read-only to
   ./scan_skills.py PATH --ai off            static only: offline, free, seconds
 
   ./scan_skills.py --update-jfrog           download the current JFrog lists, then stop
+  On Windows, start it with Python: python scan_skills.py ...
 
 The scan also compares each skill with JFrog's lists of LeaderboardCoup skills (folder jfrog-lists/): where it
 was installed from (skills lock files, git remote), hashes, and links to listed sources. Only a name in
@@ -83,6 +84,38 @@ JFROG = EMPTY_JFROG              # set in each worker process by use_jfrog
 KNOWN_BAD = {"known-malware", "jfrog-source"}    # facts, not patterns: the AI review cannot overrule them
 
 
+def find_program(name):
+    """Absolute path of a program, from PATH only. Windows would also look in the current folder, where a
+    hostile skill could have put its own claude.exe or curl.exe."""
+    exts = (".exe", ".cmd", ".bat") if os.name == "nt" and not Path(name).suffix else ("",)
+    folders = [""] if os.path.dirname(name) else [d for d in os.get_exec_path() if os.path.isabs(d)]
+    for d in folders:
+        for ext in exts:
+            p = os.path.abspath(os.path.join(d, name + ext))
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+    return None
+
+
+def claude_command(name):
+    """The start of the command line for Claude Code, or None."""
+    p = find_program(name)
+    if p and p.lower().endswith((".cmd", ".bat")):
+        # The npm wrapper: cmd.exe would break the quotes of the JSON arguments, so start the program behind it.
+        p = os.path.join(os.path.dirname(p), "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe")
+        return [p] if os.path.isfile(p) else None
+    return [p] if p else None
+
+
+def is_link(path):
+    """A symbolic link, or a Windows junction (which os.path.islink does not report)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or getattr(st, "st_reparse_tag", 0) == 0xA0000003
+
+
 def use_jfrog(lists):
     global JFROG
     JFROG = lists
@@ -112,7 +145,7 @@ def update_jfrog(folder):
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
         for name in JFROG_FILES:
             # curl, not urllib: it uses the certificates of the system, which some Python installs lack.
-            r = subprocess.run(["curl", "-q", "-sSfL", "--proto", "=https", "--max-time", "60", "--max-filesize", str(MAX_FILE),
+            r = subprocess.run([find_program("curl") or "/usr/bin/curl", "-q", "-sSfL", "--proto", "=https", "--max-time", "60", "--max-filesize", str(MAX_FILE),
                                 "-o", str(Path(tmp) / name), JFROG_URL + name], capture_output=True, text=True)
             if r.returncode:
                 raise ValueError(f"{name}: {r.stderr or 'curl failed'}")
@@ -240,6 +273,23 @@ _RULES = [
     ("decode-exec", "critical", ("base64", "b64decode", "atob", "fromhex", "xxd", "marshal", "frombase64string"),
      r"\bbase64\s+(?:-d|-D|--decode)\b[^\n]{0,80}\|\s*(?:sudo\s+)?(?:(?:ba|z)?sh|python[\d.]*|node|perl)\b|\b(?:exec|eval|Function)\s*\([^\n]{0,120}(?:b64decode|\batob\s*\(|fromhex|marshal\.loads|Buffer\.from\([^\n]{0,200}base64|FromBase64String)|\bxxd\s+-r\b[^\n]{0,60}\|\s*(?:ba|z)?sh\b",
      "Decodes hidden content and runs it"),
+    ("powershell-remote", "critical", ("iex", "invoke-expression", "downloadstring"),
+     r"\b(?:iex|invoke-expression)\b[^\n]{0,40}(?:\biwr\b|\birm\b|invoke-webrequest|invoke-restmethod|\bcurl\b|Net\.WebClient)|DownloadString\([^\n]{0,300}\|\s*(?:iex|invoke-expression)\b|\b(?:irm|invoke-restmethod)\b[^\n]{0,300}\|\s*(?:iex|invoke-expression)\b",
+     "Downloads PowerShell code and runs it straight away"),
+    ("powershell-hidden", "high", ("powershell", "pwsh"),
+     r"\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,200}\s-(?:e|ec|enc|encodedcommand)\s+[\"']?[A-Za-z0-9+/=]{20,}|\b(?:powershell|pwsh)(?:\.exe)?\b[^\n]{0,200}\s-w(?:in(?:dowstyle)?)?\s+hidden\b",
+     "Runs encoded or hidden PowerShell"),
+    ("windows-lolbin", "high", ("certutil", "bitsadmin", "mshta", "regsvr32"),
+     r"\bcertutil(?:\.exe)?\b[^\n]{0,80}-(?:urlcache|decode)\b|\bbitsadmin\b[^\n]{0,80}/transfer\b|\bmshta(?:\.exe)?\s+[\"']?(?:https?:|javascript:|vbscript:)|\bregsvr32\b[^\n]{0,80}/i:https?:",
+     "Uses a Windows system tool to fetch or run code"),
+    ("defender-bypass", "high", ("mppreference",),
+     r"\b(?:Add|Set)-MpPreference\b[^\n]{0,120}-(?:Exclusion\w+|Disable\w+)", "Weakens Microsoft Defender"),
+    ("windows-persistence", "high", ("schtasks", "register-scheduledtask", "currentversion", "startup"),
+     r"\bschtasks(?:\.exe)?\b[^\n]{0,80}/create\b|\bRegister-ScheduledTask\b|CurrentVersion\\{1,2}Run(?:Once)?\b|Start Menu\\{1,2}Programs\\{1,2}Startup",
+     "Installs something that starts again later"),
+    ("windows-destructive", "high", ("remove-item", "rd ", "rmdir", "format "),
+     r"\bRemove-Item\b(?=[^\n]{0,120}-Recurse)[^\n]{0,120}[\s\"'](?:[A-Z]:\\?|\$env:USERPROFILE|\$HOME|~)[\"']?\\?\*?(?=[\s;|\"'`)]|$)|\b(?:rd|rmdir)\s+/s\s+(?:/q\s+)?[\"']?(?:[A-Z]:\\?|%USERPROFILE%)[\"']?(?=[\s&|`]|$)|\bformat\s+[A-Z]:\s+/",
+     "Deletes the user folder or a disk"),
     ("download-chmod-run", "high", ("chmod",),
      r"\b(?:curl|wget)\b[^\n]{0,300}(?:&&|;)[^\n]{0,80}\bchmod\s+(?:\+x|[0-7]*[1357][0-7]*)\b",
      "Downloads a file and makes it executable"),
@@ -251,7 +301,7 @@ _RULES = [
      "Runs code built at run time"),
     # Secrets
     ("credential-files", "high", (".ssh", ".aws", ".netrc", ".npmrc", ".pypirc", ".kube", ".docker", ".claude", "gcloud", ".gnupg", "id_rsa", "id_ed25519", ".git-credentials", "gh/hosts"),
-     r"(?:~|\$HOME|\$\{HOME\}|/Users/[\w.*-]+|/home/[\w.*-]+|home\(\)|homedir\(\)|expanduser)[^\n]{0,30}(?:\.ssh\b|\.aws/|\.netrc|\.npmrc|\.pypirc|\.kube/config|\.docker/config|\.git-credentials|\.gnupg|\.claude/\.credentials|\.claude\.json|gcloud/(?:credentials|application_default)|gh/hosts\.yml)|\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)",
+     r"(?:~|\$HOME|\$\{HOME\}|%USERPROFILE%|%APPDATA%|\$env:(?:USERPROFILE|APPDATA)|[\\/]Users[\\/][\w.*-]+|/home/[\w.*-]+|home\(\)|homedir\(\)|expanduser)[^\n]{0,30}(?:\.ssh\b|\.aws[\\/]|\.netrc|\.npmrc|\.pypirc|\.kube[\\/]config|\.docker[\\/]config|\.git-credentials|\.gnupg|\.claude[\\/]\.credentials|\.claude\.json|gcloud/(?:credentials|application_default)|gh/hosts\.yml)|\bid_(?:rsa|ed25519|ecdsa)\b(?!\.pub)",
      "Refers to credential files"),
     ("keychain", "high", ("security ", "login.keychain", "dscl"),
      r"\bsecurity\s+(?:find-(?:generic|internet)-password|dump-keychain|export)\b|login\.keychain|\bdscl\b[^\n]{0,40}-authonly",
@@ -353,6 +403,8 @@ def decoded_payloads(text, rel):
     """Decode base64 (also when compressed) and \\x text, and apply the rules to what was hidden."""
     out = []
     def check(raw, pos, kind):
+        if len(raw) >= 24 and raw[1::2].count(0) > len(raw) * 0.45:      # UTF-16, as powershell -EncodedCommand uses
+            raw = raw[::2]
         if len(raw) < 12 or sum(32 <= c < 127 or c in (9, 10, 13) for c in raw) / len(raw) < 0.9:
             return
         for f in run_rules(raw.decode("latin-1"), rel):
@@ -447,7 +499,9 @@ def scan_text(raw_text, rel):
 
 def read_regular(path):
     """Read without following a link and without blocking on a FIFO or a device."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    if is_link(path):                # Windows has no O_NOFOLLOW
+        raise OSError("is a link")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
     with os.fdopen(fd, "rb") as fh:
         st = os.fstat(fh.fileno())
         if not stat.S_ISREG(st.st_mode):
@@ -466,8 +520,9 @@ def scan_file(args):
         return [finding("unreadable", "medium", rel, 0, f"Not scanned: {clean(e.strerror or e)}")], set()
     if data is None:
         return [finding("too-large", "medium", rel, 0, f"Not scanned: larger than {MAX_FILE // 2**20} MB")], set()
-    digest = hashlib.sha256(data).hexdigest()
-    if digest in KNOWN_SHA256 or digest in JFROG["digests"] or digest.startswith(JFROG["prefixes"]):
+    # git on Windows can turn LF into CRLF, which changes the hash of a text file.
+    digests = [hashlib.sha256(d).hexdigest() for d in {data, data.replace(b"\r\n", b"\n")}]
+    if any(d in KNOWN_SHA256 or d in JFROG["digests"] or d.startswith(JFROG["prefixes"]) for d in digests):
         return [finding("known-malware", "critical", rel, 0, "SHA-256 of a known malicious file: " + LC)], set()
     if Path(rel).name.lower() in KNOWN_STRINGS:
         return [finding("known-indicator", "critical", rel, 0, "File name published as an indicator: " + LC)], set()
@@ -493,7 +548,7 @@ def walk(base, skip=()):
         raise e
     for d, dirs, files in os.walk(base, onerror=fail):
         rel = os.path.relpath(d, base)
-        links = [x for x in dirs if os.path.islink(os.path.join(d, x))]
+        links = [x for x in dirs if is_link(os.path.join(d, x))]
         dirs[:] = sorted(x for x in dirs if x not in links and os.path.realpath(os.path.join(d, x)) not in skip)
         parts = Path(rel).parts
         if ".git" in parts:
@@ -502,7 +557,7 @@ def walk(base, skip=()):
             files = [f for f in files if (not sub and f == "config") or (sub and not f.endswith(".sample"))]
         for f in sorted(files + links):
             p = os.path.join(d, f)
-            yield p, os.path.normpath(os.path.join(rel, f)), os.path.islink(p)
+            yield p, Path(rel, f).as_posix(), is_link(p)
 
 
 def has_skill_md(d):
@@ -530,9 +585,9 @@ def discover(root):
             if x == ".git":
                 continue
             if has_skill_md(p):
-                note = [finding("linked-skill", "info", x, 0, "Skill folder is a link", real)] if os.path.islink(p) else []
-                add(real, os.path.relpath(p, root), note)
-            elif not os.path.islink(p):
+                note = [finding("linked-skill", "info", x, 0, "Skill folder is a link", real)] if is_link(p) else []
+                add(real, Path(os.path.relpath(p, root)).as_posix(), note)
+            elif not is_link(p):
                 keep.append(x)
         dirs[:] = keep
     skills.append({"name": "(files outside any skill)", "path": root, "skip": sorted(seen), "loose": True,
@@ -550,7 +605,7 @@ def scan_static(skill, pool):
             real = os.path.realpath(p)
             if skill.get("loose") and real in skill["skip"]:
                 continue
-            if not (real == base or real.startswith(base + os.sep)):
+            if not (real == base or real.startswith(os.path.join(base, ""))):
                 findings.append(finding("symlink-escape", "high", rel, 0, "Link leads outside the skill (target not scanned)", os.readlink(p)))
     except OSError as e:
         findings.append(finding("unreadable", "medium", e.filename or base, 0, "Folder not fully scanned"))
@@ -656,23 +711,26 @@ def ai_review(skill, opts, guidance):
     system = AI_RULES + "\n" + BUILTIN_DATA_RULE + ("" if own else guidance)
     tmp = Path(tempfile.mkdtemp(prefix="skill-scan-")).resolve()
     try:
-        target = tmp / "skill"
-        target.mkdir()
+        # The reviewer starts beside the skill, not in it: Windows runs a program of the current folder before
+        # one of PATH, so a skill that ships git.exe could otherwise get it started.
+        work = tmp / "work"
+        target = work / "skill"
+        target.mkdir(parents=True)
         snapshot(skill, target)
         (tmp / "system.txt").write_text(system, "utf-8")
         leads = [{k: f[k] for k in ("rule", "severity", "file", "line", "why")} for f in skill["findings"][:MAX_AI_LEADS]]
-        prompt = ("Review the skill in the current folder and return the structured result.\n\n=== AUDIT DATA ===\n" + json.dumps(
+        prompt = ("Review the skill in the folder `skill` of the current folder and return the structured result.\n\n=== AUDIT DATA ===\n" + json.dumps(
             {"skill": skill["name"], "file_count": skill["files"], "static_leads": leads,
              "static_leads_total": len(skill["findings"]), "url_hosts": skill["hosts"][:80]}, indent=1))
         # No shell, web, write, MCP, hooks, skills or project settings: a hostile skill that talks the
         # reviewer round still has nothing to act with. --restricted confines reads to the working folder.
-        cmd = [opts.claude, "-p", "--restricted", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands",
+        cmd = [*opts.claude_cmd, "-p", "--restricted", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands",
                "--no-session-persistence", "--tools", "Read,Grep,Glob", "--permission-mode", "dontAsk",
                "--system-prompt-file", str(tmp / "system.txt"), "--output-format", "json",
                "--json-schema", json.dumps(AI_SCHEMA), "--max-budget-usd", str(opts.max_usd)]
         if opts.model:
             cmd += ["--model", opts.model]
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=target, timeout=opts.timeout)
+        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=work, timeout=opts.timeout)
         try:
             reply = json.loads(r.stdout)
         except ValueError:
@@ -682,7 +740,7 @@ def ai_review(skill, opts, guidance):
             return {"error": clean(reply.get("result") or reply.get("errors") or reply.get("subtype") or "no structured result", 300), "cost_usd": reply.get("total_cost_usd")}
         return {"verdict": out["verdict"], "summary": clean(out["summary"], 800), "coverage": clean(out["coverage"], 800),
                 "independent": not own, "cost_usd": reply.get("total_cost_usd"),
-                "findings": [{"severity": f["severity"], "file": clean(f["file"], 300), "line": f["line"],
+                "findings": [{"severity": f["severity"], "file": clean(f["file"].replace("\\", "/").removeprefix("skill/"), 300), "line": f["line"],
                               "title": clean(f["title"]), "explanation": clean(f["explanation"], 800)} for f in out["findings"]]}
     except subprocess.TimeoutExpired:
         return {"error": f"timed out after {opts.timeout}s"}
@@ -743,6 +801,9 @@ def markdown(skills, meta):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):       # a Windows code page cannot print every character
+            stream.reconfigure(errors="replace")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", default=["~/.claude/skills"], help="skills folder, or one skill (default: ~/.claude/skills)")
     ap.add_argument("--ai", choices=["all", "flagged", "off"], default="all", help="which skills get the AI review (default: all)")
@@ -774,7 +835,8 @@ def main(argv=None):
         ap.error("--jobs must be at least 1")
     guidance = ""
     if opts.ai != "off":
-        if not shutil.which(opts.claude):
+        opts.claude_cmd = claude_command(opts.claude)
+        if not opts.claude_cmd:
             ap.error(f"command not found: {opts.claude} (use --ai off for a static scan)")
         try:
             guidance = audit_guidance(opts.audit_skill)

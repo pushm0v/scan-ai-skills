@@ -10,8 +10,8 @@ Scan a folder of AI agent skills (`SKILL.md` folders) for malicious or suspiciou
 
 ## Requirements
 
-- Python 3.9 or later, no packages. macOS or Linux.
-- `curl` for `--update-jfrog`.
+- Python 3.9 or later, no packages. Windows, macOS or Linux.
+- `curl` for `--update-jfrog` (part of Windows 10 and later, and of macOS).
 - For the AI review: [Claude Code](https://claude.com/claude-code), and the
   [security-audit skill](https://github.com/cloudflare/security-audit-skill) in `~/.claude/skills/security-audit`
   (or name its folder with `--audit-skill`).
@@ -25,6 +25,10 @@ Scan a folder of AI agent skills (`SKILL.md` folders) for malicious or suspiciou
 ./scan_skills.py                          # AI review of every skill
 ./scan_skills.py path/to/skills --ai off  # another folder
 ```
+
+On Windows, start it with Python: `python scan_skills.py --ai off`. Turn on
+[long paths](https://learn.microsoft.com/windows/win32/fileio/maximum-file-path-limitation) if the report says that
+files could not be read.
 
 The AI review sends skill contents to Claude through your own account and costs money: at most $2 for each skill by
 default (`--max-usd`). Reports go to `skill-scan-reports/`. They hold local paths and the names of your skills, so
