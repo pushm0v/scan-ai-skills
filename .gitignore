@@ -1,0 +1,5 @@
+# Reports hold local paths and the names of installed skills
+skill-scan-reports/
+# Downloaded with --update-jfrog
+jfrog-lists/
+__pycache__/
